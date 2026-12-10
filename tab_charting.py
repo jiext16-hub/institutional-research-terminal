@@ -173,6 +173,15 @@ RATIO_METRICS = {
     "Current Ratio",
 }
 
+VALUATION_MULTIPLE_CAPS = {
+    "P/E (TTM)": 120.0,
+    "EV / EBITDA (TTM)": 100.0,
+    "Price / Free Cash Flow": 120.0,
+    "P/S (TTM)": 60.0,
+    "EV / Revenue (TTM)": 60.0,
+    "P/B": 60.0,
+}
+
 COUNT_METRICS = {
     "Diluted Shares Outstanding",
     "Volume",
@@ -289,6 +298,8 @@ def _init_chart_state(ticker_input):
         st.session_state.chart_timeframe = "5Y"
     if "chart_scale_mode" not in st.session_state:
         st.session_state.chart_scale_mode = "Absolute Values"
+    if "chart_cap_multiples" not in st.session_state:
+        st.session_state.chart_cap_multiples = True
     if "chart_rule_notice" not in st.session_state:
         st.session_state.chart_rule_notice = None
 
@@ -616,8 +627,8 @@ def render_charting_tab(ticker_input, data_engine):
         st.markdown("### 📈 Fundamental & Peer Comparison Chart")
         st.caption("10-Year SEC EDGAR XBRL Fundamentals & Market History — Seeking Alpha Style Workbench")
 
-    # Top Action Bar: + Select Symbols | + Select Metrics | Scale Toggle
-    act1, act2, act3 = st.columns([1.4, 1.4, 2.2])
+    # Top Action Bar: + Select Symbols | + Select Metrics | Scale Toggle | Outlier Cap Toggle
+    act1, act2, act3, act4 = st.columns([1.3, 1.3, 1.7, 1.3], vertical_alignment="center")
     with act1:
         sym_label = f"+ Select Symbols ({len(symbols)})"
         if st.button(sym_label, use_container_width=True, type="secondary", key="btn_open_symbols"):
@@ -640,6 +651,14 @@ def render_charting_tab(ticker_input, data_engine):
         )
         if scale_mode:
             st.session_state.chart_scale_mode = scale_mode
+    with act4:
+        cap_multiples = st.checkbox(
+            "Cap Extreme Multiples",
+            value=st.session_state.chart_cap_multiples,
+            key="sa_cap_multiples",
+            help="Clips valuation ratio spikes (e.g. P/E > 120x) so one outlier quarter doesn't flatten peer lines. Hover always shows exact values.",
+        )
+        st.session_state.chart_cap_multiples = cap_multiples
 
     # Horizontal Timeframe Bar: 1D | 5D | 1M | 6M | YTD | 1Y | 3Y | 5Y | 10Y
     timeframe = st.segmented_control(
@@ -697,8 +716,9 @@ def render_charting_tab(ticker_input, data_engine):
         st.error("Unable to load data for the selected symbol(s). Please verify ticker symbols and retry.")
         return
 
-    # Determine exact display window [start_date, end_date]
-    end_date = global_max_date
+    # Determine exact display window [start_date, end_date] strictly clamped to today (never 2027/2028)
+    today_clamp = pd.Timestamp.today().normalize()
+    end_date = global_max_date if intraday_compatible else min(global_max_date, today_clamp)
     if intraday_compatible:
         start_date = min(df.index.min() for df in data_dict.values())
     else:
@@ -710,6 +730,7 @@ def render_charting_tab(ticker_input, data_engine):
     # Build Series Payload (for both Summary Cards & Plotly Traces)
     series_items = []
     missing_metrics = []
+    capped_notes = []
     color_idx = 0
 
     for sym in symbols:
@@ -721,6 +742,10 @@ def render_charting_tab(ticker_input, data_engine):
             df_win = df_sym.tail(2)
 
         for metric in metrics:
+            cap_limit = VALUATION_MULTIPLE_CAPS.get(metric) if st.session_state.chart_cap_multiples else None
+            was_capped = False
+            true_s = None
+
             # For Price Return (%) and Total Return (%), compute directly from Close / Adj Close relative to window start
             if metric == "Price Return (%)":
                 raw_col = "Close" if "Close" in df_win.columns else "Price"
@@ -733,6 +758,7 @@ def render_charting_tab(ticker_input, data_engine):
                     continue
                 base_v = float(raw_s.iloc[0])
                 plot_s = ((raw_s / base_v) - 1.0) * 100.0 if base_v != 0 else raw_s * 0.0
+                true_s = plot_s
                 latest_abs = float(plot_s.iloc[-1])
                 period_pct = latest_abs
                 unit_group = "pct"
@@ -748,6 +774,7 @@ def render_charting_tab(ticker_input, data_engine):
                     continue
                 base_v = float(raw_s.iloc[0])
                 plot_s = ((raw_s / base_v) - 1.0) * 100.0 if base_v != 0 else raw_s * 0.0
+                true_s = plot_s
                 latest_abs = float(plot_s.iloc[-1])
                 period_pct = latest_abs
                 unit_group = "pct"
@@ -772,10 +799,19 @@ def render_charting_tab(ticker_input, data_engine):
                         plot_s = ((raw_s - first_v) / abs(first_v)) * 100.0
                     else:
                         plot_s = raw_s * 0.0
+                    true_s = plot_s
                     unit_group = "pct"
                     plot_is_pct = True
                 else:
-                    plot_s = raw_s
+                    true_s = raw_s
+                    if cap_limit is not None:
+                        exceeded = (raw_s > cap_limit) | (raw_s < 0)
+                        if exceeded.any():
+                            was_capped = True
+                            capped_notes.append(f"{sym} {metric} (capped at {cap_limit:.0f}x)")
+                        plot_s = raw_s.clip(lower=0.0, upper=cap_limit)
+                    else:
+                        plot_s = raw_s
                     unit_group = get_metric_unit_group(metric)
                     plot_is_pct = False
 
@@ -785,6 +821,8 @@ def render_charting_tab(ticker_input, data_engine):
                     "metric": metric,
                     "color": SERIES_COLORS[color_idx % len(SERIES_COLORS)],
                     "series": plot_s,
+                    "true_series": true_s,
+                    "cap_limit": cap_limit if was_capped else None,
                     "latest_abs": latest_abs,
                     "latest_plot": float(plot_s.iloc[-1]),
                     "period_pct": period_pct,
@@ -884,18 +922,28 @@ def render_charting_tab(ticker_input, data_engine):
             "Switch to **% Change** above to compare their trajectories on a unified scale."
         )
 
+    if capped_notes:
+        st.caption(
+            f"ℹ️ Outlier cap active for visual scale: {', '.join(capped_notes)} — "
+            "hover over any point to inspect the true uncapped value, or uncheck **Cap Extreme Multiples**."
+        )
+
     fig = make_subplots(specs=[[{"secondary_y": use_secondary_y}]])
 
     for item in series_items:
         s = item["series"]
+        ts = item["true_series"]
+        cap_lim = item.get("cap_limit")
         trace_label = f"{item['symbol']} ({item['metric']})"
         if is_pct_mode and item["metric"] not in ("Price Return (%)", "Total Return (%)"):
             trace_label = f"{item['symbol']} ({item['metric']} % Chg)"
 
-        custom_hover = [
-            format_metric_value(v, item["metric"], is_pct_normalized=item["plot_is_pct"])
-            for v in s.values
-        ]
+        custom_hover = []
+        for plotted_v, true_v in zip(s.values, ts.values):
+            txt = format_metric_value(true_v, item["metric"], is_pct_normalized=item["plot_is_pct"])
+            if cap_lim is not None and pd.notna(true_v) and float(true_v) > cap_lim:
+                txt = f"{txt} (capped at {cap_lim:.0f}x)"
+            custom_hover.append(txt)
 
         on_secondary = use_secondary_y and (item["unit_group"] == distinct_units[1])
 
@@ -917,7 +965,7 @@ def render_charting_tab(ticker_input, data_engine):
     if is_pct_mode or all(it["metric"] in ("Price Return (%)", "Total Return (%)") for it in series_items):
         fig.add_hline(y=0, line_dash="dot", line_color="rgba(255,255,255,0.28)", line_width=1)
 
-    # Axis Formatting
+    # Axis Formatting (full auto-scale + 2D box-zoom Y rescaling enabled)
     if is_pct_mode:
         y1_title = "% Change"
         y1_tickprefix, y1_ticksuffix = "", "%"
@@ -934,6 +982,8 @@ def render_charting_tab(ticker_input, data_engine):
         title_text=y1_title,
         tickprefix=y1_tickprefix,
         ticksuffix=y1_ticksuffix,
+        autorange=True,
+        fixedrange=False,
         gridcolor="rgba(255,255,255,0.08)",
         zerolinecolor="rgba(255,255,255,0.18)",
         secondary_y=False,
@@ -948,14 +998,21 @@ def render_charting_tab(ticker_input, data_engine):
             title_text=y2_title,
             tickprefix=y2_tickprefix,
             ticksuffix=y2_ticksuffix,
+            autorange=True,
+            fixedrange=False,
             showgrid=False,
             secondary_y=True,
         )
 
+    # Strictly clamp X-axis to actual data range (eliminates blank 2027-2028 padding)
+    actual_min_x = min(it["series"].index.min() for it in series_items)
+    actual_max_x = max(it["series"].index.max() for it in series_items)
+
     xaxis_cfg = dict(
+        range=[actual_min_x, actual_max_x],
         showgrid=True,
         gridcolor="rgba(255,255,255,0.05)",
-        rangeslider=dict(visible=not intraday_compatible, thickness=0.06),
+        rangeslider=dict(visible=False),
     )
     if not intraday_compatible:
         xaxis_cfg["rangebreaks"] = [dict(bounds=["sat", "mon"])]
@@ -971,7 +1028,7 @@ def render_charting_tab(ticker_input, data_engine):
         plot_bgcolor="rgba(17,22,30,0.45)",
         height=580,
         hovermode="x unified",
-        dragmode="pan",
+        dragmode="zoom",
         showlegend=False,
         xaxis=xaxis_cfg,
         margin=dict(l=16, r=16, t=18, b=16),

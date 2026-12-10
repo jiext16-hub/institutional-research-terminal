@@ -57,50 +57,71 @@ def get_peer_suggestions(ticker):
 
 
 # ==========================================
-# Caching SEC CIK Mapping
+# Caching SEC CIK Mapping (Never Cache Failures)
 # ==========================================
 @st.cache_data(ttl=86400)
+def _fetch_sec_cik_mapping_cached():
+    last_err = None
+    for _ in range(2):
+        try:
+            res = requests.get(
+                "https://www.sec.gov/files/company_tickers.json",
+                headers=SEC_HEADERS,
+                timeout=20,
+            )
+            if res.status_code == 200:
+                data = res.json()
+                mapping = {}
+                for item in data.values():
+                    t = str(item.get("ticker", "")).strip().upper()
+                    cik = str(item.get("cik_str", "")).strip().zfill(10)
+                    if t:
+                        mapping[t] = cik
+                        if "-" in t:
+                            mapping[t.replace("-", ".")] = cik
+                        elif "." in t:
+                            mapping[t.replace(".", "-")] = cik
+                if mapping:
+                    return mapping
+            last_err = RuntimeError(f"SEC CIK HTTP {res.status_code}")
+        except Exception as e:
+            last_err = e
+    raise RuntimeError(f"SEC CIK fetch failed: {last_err}")
+
+
 def get_sec_cik_mapping():
     try:
-        res = requests.get(
-            "https://www.sec.gov/files/company_tickers.json",
-            headers=SEC_HEADERS,
-            timeout=12,
-        )
-        if res.status_code != 200:
-            return {}
-        data = res.json()
-        mapping = {}
-        for item in data.values():
-            t = str(item.get("ticker", "")).strip().upper()
-            cik = str(item.get("cik_str", "")).strip().zfill(10)
-            if t:
-                mapping[t] = cik
-                # Also map dot/dash variants (e.g. BRK-B <-> BRK.B)
-                if "-" in t:
-                    mapping[t.replace("-", ".")] = cik
-                elif "." in t:
-                    mapping[t.replace(".", "-")] = cik
-        return mapping
+        return _fetch_sec_cik_mapping_cached()
     except Exception:
         return {}
 
 
 @st.cache_data(ttl=86400)
+def _fetch_sec_company_facts_cached(cik):
+    url = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
+    last_err = None
+    for _ in range(2):
+        try:
+            res = requests.get(url, headers=SEC_HEADERS, timeout=25)
+            if res.status_code == 200:
+                payload = res.json()
+                if payload and payload.get("facts"):
+                    return payload
+            last_err = RuntimeError(f"SEC facts HTTP {res.status_code}")
+        except Exception as e:
+            last_err = e
+    raise RuntimeError(f"SEC companyfacts fetch failed for CIK {cik}: {last_err}")
+
+
 def get_sec_company_facts(ticker):
-    """Fetch and cache the full SEC EDGAR companyfacts JSON for a US ticker."""
+    """Fetch and cache the full SEC EDGAR companyfacts JSON for a US ticker without caching transient failures."""
     ciks = get_sec_cik_mapping()
     sym = ticker.strip().upper()
     cik = ciks.get(sym) or ciks.get(sym.replace("-", ".")) or ciks.get(sym.replace(".", "-"))
     if not cik:
         return None
-
-    url = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
     try:
-        res = requests.get(url, headers=SEC_HEADERS, timeout=15)
-        if res.status_code != 200:
-            return None
-        return res.json()
+        return _fetch_sec_company_facts_cached(cik)
     except Exception:
         return None
 
@@ -546,7 +567,7 @@ def fetch_sec_edgar_fundamentals(ticker, split_dates=None):
             preferred_units=["shares"],
         )
         if not df_sh.empty:
-            df_sh = df_sh[df_sh["val"] > 0].copy()
+            df_sh = df_sh[df_sh["val"] > 100_000].copy()
             if df_sh.empty:
                 return pd.Series(dtype="float64", name="SEC Shares")
             df_sh = _apply_split_adjustments(df_sh, split_dates)
@@ -575,6 +596,20 @@ def fetch_sec_edgar_fundamentals(ticker, split_dates=None):
             preferred_units=["shares"],
             split_dates=split_dates,
         )
+    # Last-resort SEC diluted shares: |Net Income (TTM) / EPS Diluted (TTM)|
+    if shares_s.empty and "Net Income" in extracted_ttm:
+        _, eps_ttm = extract_sec_flow(
+            usg,
+            ["EarningsPerShareDiluted", "EarningsPerShareBasic"],
+            "SEC EPS",
+            preferred_units=["USD/shares"],
+        )
+        if not eps_ttm.empty:
+            ni_aligned = extracted_ttm["Net Income"].reindex(eps_ttm.index, method="nearest", tolerance=pd.Timedelta(days=15))
+            implied = (ni_aligned.abs() / eps_ttm.abs().replace(0, np.nan)).dropna()
+            implied = implied[implied > 100_000]
+            if not implied.empty:
+                shares_s = implied.astype("float64").rename("SEC Shares")
     if not shares_s.empty:
         series_list.append(shares_s)
 
@@ -730,28 +765,24 @@ def get_fundamental_chart_data(ticker):
         df_price["Annual Dividend Per Share (TTM)"] = 0.0
         df_price["Dividend Yield (TTM %)"] = 0.0
 
-    # Safe info fetch (yfinance ticker.info may be rate-limited on cloud IPs)
+    # Safe info + fast_info fetch (yfinance ticker.info may be rate-limited on cloud IPs)
     try:
         info = stock.info or {}
+        if not isinstance(info, dict):
+            info = {}
     except Exception:
         info = {}
 
     last_close = float(df_price["Close"].iloc[-1])
-    mcap_info = float(info.get("marketCap") or 0)
-    implied_sh = float(info.get("impliedSharesOutstanding") or 0)
-    sh_info = float(info.get("sharesOutstanding") or 0)
-    if implied_sh > 1000:
-        current_shares = implied_sh
-        has_yf_shares = True
-    elif mcap_info > 0 and last_close > 0:
-        current_shares = mcap_info / last_close
-        has_yf_shares = True
-    elif sh_info > 1000:
-        current_shares = sh_info
-        has_yf_shares = True
-    else:
-        current_shares = 0.0
-        has_yf_shares = False
+    current_shares = get_reliable_shares_outstanding(
+        sym,
+        stock=stock,
+        info=info,
+        price=last_close,
+        split_dates=split_dates,
+        allow_sec=False,
+    )
+    has_yf_shares = current_shares > 100_000
 
     # 1. Primary Source: SEC EDGAR 10Y+ Fundamentals
     df_q = fetch_sec_edgar_fundamentals(sym, split_dates=split_dates)
@@ -995,6 +1026,130 @@ def _sec_latest_value(df_sec, col_names):
     return 0.0
 
 
+def _read_fast_info(stock):
+    """Safely extract key metrics from yfinance fast_info across yfinance 0.2.x & 1.x key names."""
+    out = {}
+    try:
+        fi = stock.fast_info
+        if fi is None:
+            return out
+        key_aliases = {
+            "lastPrice": ("last_price", "lastPrice", "regularMarketPrice"),
+            "marketCap": ("market_cap", "marketCap"),
+            "shares": ("shares",),
+            "yearHigh": ("year_high", "yearHigh"),
+            "yearLow": ("year_low", "yearLow"),
+        }
+        for canonical, aliases in key_aliases.items():
+            for alias in aliases:
+                try:
+                    val = fi.get(alias) if hasattr(fi, "get") else getattr(fi, alias, None)
+                except Exception:
+                    try:
+                        val = fi[alias]
+                    except Exception:
+                        val = None
+                fval = _safe_float(val)
+                if fval > 0:
+                    out[canonical] = fval
+                    break
+    except Exception:
+        pass
+    return out
+
+
+def get_reliable_shares_outstanding(
+    ticker,
+    stock=None,
+    info=None,
+    fast=None,
+    fin_dfs=None,
+    bs_dfs=None,
+    df_sec=None,
+    price=0.0,
+    split_dates=None,
+    allow_sec=True,
+):
+    """
+    Single rock-solid helper to resolve actual raw Shares Outstanding (> 100,000, never in millions/thousands,
+    never silently 0 or 1 when yfinance.info is rate-limited on cloud IPs).
+    Order:
+      1. yfinance info (impliedSharesOutstanding -> marketCap/price -> sharesOutstanding)
+      2. yfinance fast_info (shares -> marketCap/price)
+      3. yfinance financial statements (Diluted Average Shares / Ordinary Shares Number / Share Issued)
+      4. SEC EDGAR latest split-adjusted diluted/common shares (actual raw shares)
+    """
+    sym = (ticker or "").strip().upper()
+    if not sym:
+        return 0.0
+
+    # 1. yfinance info
+    if info is None and stock is not None:
+        try:
+            info = stock.info or {}
+        except Exception:
+            info = {}
+    if isinstance(info, dict) and info:
+        imp_sh = _safe_float(info.get("impliedSharesOutstanding"))
+        if imp_sh > 100_000:
+            return imp_sh
+        mcap_i = _safe_float(info.get("marketCap"))
+        px = _safe_float(price) or _safe_float(info.get("currentPrice") or info.get("regularMarketPrice"))
+        if mcap_i > 0 and px > 0 and (mcap_i / px) > 100_000:
+            return mcap_i / px
+        sh_i = _safe_float(info.get("sharesOutstanding"))
+        if sh_i > 100_000:
+            return sh_i
+
+    # 2. yfinance fast_info
+    if fast is None:
+        if stock is None:
+            try:
+                stock = yf.Ticker(sym)
+            except Exception:
+                stock = None
+        fast = _read_fast_info(stock) if stock is not None else {}
+    if isinstance(fast, dict) and fast:
+        fi_sh = _safe_float(fast.get("shares"))
+        if fi_sh > 100_000:
+            return fi_sh
+        fi_mcap = _safe_float(fast.get("marketCap"))
+        px = _safe_float(price) or _safe_float(fast.get("lastPrice"))
+        if fi_mcap > 0 and px > 0 and (fi_mcap / px) > 100_000:
+            return fi_mcap / px
+
+    # 3. yfinance financial statements
+    stmt_dfs = []
+    if fin_dfs:
+        stmt_dfs.extend(fin_dfs)
+    if bs_dfs:
+        stmt_dfs.extend(bs_dfs)
+    if stmt_dfs:
+        stmt_sh = _safe_float(
+            get_first_valid(
+                stmt_dfs,
+                [
+                    "Diluted Average Shares",
+                    "Basic Average Shares",
+                    "Ordinary Shares Number",
+                    "Share Issued",
+                ],
+            )
+        )
+        if stmt_sh > 100_000:
+            return stmt_sh
+
+    # 4. SEC EDGAR latest consolidated diluted/common shares (actual raw shares)
+    if allow_sec:
+        if df_sec is None:
+            df_sec = fetch_sec_edgar_fundamentals(sym, split_dates=split_dates)
+        sec_sh = _sec_latest_value(df_sec, ["SEC Shares"])
+        if sec_sh > 100_000:
+            return sec_sh
+
+    return 0.0
+
+
 def fetch_yfinance_fallback(ticker):
     try:
         sym = ticker.strip().upper()
@@ -1009,19 +1164,7 @@ def fetch_yfinance_fallback(ticker):
             info = {}
 
         # Safely pull fast_info as lightweight backup
-        fast = {}
-        try:
-            fi = stock.fast_info
-            if fi is not None:
-                for k in ("lastPrice", "marketCap", "shares", "yearHigh", "yearLow"):
-                    try:
-                        v = fi.get(k) if hasattr(fi, "get") else getattr(fi, k, None)
-                        if v is not None:
-                            fast[k] = v
-                    except Exception:
-                        pass
-        except Exception:
-            fast = {}
+        fast = _read_fast_info(stock)
 
         # Safely pull financial statements
         def _safe_attr(obj, attr):
@@ -1076,16 +1219,17 @@ def fetch_yfinance_fallback(ticker):
         bvps = _safe_float(info.get("bookValue"))
         forward_eps = _safe_float(info.get("forwardEps") or info.get("trailingEps"))
 
-        implied_sh = _safe_float(info.get("impliedSharesOutstanding"))
-        yf_shares = _safe_float(info.get("sharesOutstanding") or fast.get("shares"))
-        if implied_sh > 1000:
-            shares = implied_sh
-        elif mcap > 0 and price > 0:
-            shares = mcap / price
-        elif yf_shares > 1000:
-            shares = yf_shares
-        else:
-            shares = 0.0
+        shares = get_reliable_shares_outstanding(
+            sym,
+            stock=stock,
+            info=info,
+            fast=fast,
+            fin_dfs=[qfin, fin],
+            bs_dfs=[qbs, bs],
+            price=price,
+            split_dates=split_dates_1y,
+            allow_sec=False,
+        )
 
         total_rev = _safe_float(info.get("totalRevenue"))
         if total_rev <= 0:
@@ -1134,14 +1278,14 @@ def fetch_yfinance_fallback(ticker):
         # ==============================================================
         needs_sec_fallback = any(
             v <= 0
-            for v in [mcap, ev, trailing_pe, pb, shares, total_rev, ebitda, total_assets, stockholders_equity]
+            for v in [mcap, ev, trailing_pe, pb, shares, total_rev, ebitda, total_assets, stockholders_equity, bvps, forward_eps]
         ) or (net_income == 0) or (fcf == 0)
 
         used_sec_valuation = False
         if needs_sec_fallback:
             df_sec = fetch_sec_edgar_fundamentals(sym, split_dates=split_dates_1y)
             if df_sec is not None and not df_sec.empty:
-                sec_shares = _sec_latest_value(df_sec, ["SEC Shares"])
+                sec_shares = get_reliable_shares_outstanding(sym, df_sec=df_sec, allow_sec=True)
                 sec_rev = _sec_latest_value(df_sec, ["Total Revenue (TTM)"])
                 sec_ni = _sec_latest_value(df_sec, ["Net Income (TTM)"])
                 sec_ebitda = _sec_latest_value(df_sec, ["EBITDA (TTM)"])
@@ -1153,7 +1297,7 @@ def fetch_yfinance_fallback(ticker):
                 sec_cash = _sec_latest_value(df_sec, ["Cash & Short-Term Investments", "Cash & Equivalents"])
                 sec_div_paid = abs(_sec_latest_value(df_sec, ["Dividends Paid (TTM)"]))
 
-                if shares <= 1000 and sec_shares > 1000:
+                if shares <= 100_000 and sec_shares > 100_000:
                     shares = sec_shares
                     used_sec_valuation = True
                 if total_rev <= 0 and sec_rev > 0:
@@ -1174,16 +1318,13 @@ def fetch_yfinance_fallback(ticker):
                     total_debt = sec_debt
                 if total_cash <= 0 and sec_cash > 0:
                     total_cash = sec_cash
-                if div_rate <= 0 and sec_div_paid > 0 and shares > 1000:
+                if div_rate <= 0 and sec_div_paid > 0 and shares > 100_000:
                     div_rate = sec_div_paid / shares
                 if payout_ratio <= 0 and sec_div_paid > 0 and net_income > 0:
                     payout_ratio = sec_div_paid / net_income
 
         # Final valuation computations whenever yfinance returned 0 / None / N/A
-        if shares <= 0:
-            shares = 1.0
-
-        if mcap <= 0 and price > 0 and shares > 1000:
+        if mcap <= 0 and price > 0 and shares > 100_000:
             mcap = price * shares
             used_sec_valuation = True
 
@@ -1197,14 +1338,14 @@ def fetch_yfinance_fallback(ticker):
             trailing_pe = mcap / net_income
             used_sec_valuation = True
 
-        if bvps <= 0 and stockholders_equity > 0 and shares > 1000:
+        if bvps <= 0 and stockholders_equity > 0 and shares > 100_000:
             bvps = stockholders_equity / shares
 
         if pb <= 0 and mcap > 0 and stockholders_equity > 0:
             pb = mcap / stockholders_equity
             used_sec_valuation = True
 
-        if forward_eps <= 0 and net_income > 0 and shares > 1000:
+        if forward_eps <= 0 and net_income > 0 and shares > 100_000:
             forward_eps = net_income / shares
 
         if forward_pe <= 0 and price > 0 and forward_eps > 0:
@@ -1237,6 +1378,7 @@ def fetch_yfinance_fallback(ticker):
             "FCF": fcf,
             "Total_Assets": total_assets,
             "Total_Liabilities": total_liabilities,
+            "Stockholders_Equity": stockholders_equity,
             "Cash": total_cash,
             "Net_Debt": net_debt,
             "Dividend_Rate": div_rate,
