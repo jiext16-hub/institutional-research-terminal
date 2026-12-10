@@ -659,16 +659,50 @@ def fetch_sec_edgar_fundamentals(ticker, split_dates=None):
 # ==========================================
 # Charting Data Compilers
 # ==========================================
-@st.cache_data(ttl=3600)
-def get_technical_chart_data(ticker):
-    df = yf.Ticker(ticker).history(period="10y", interval="1d", auto_adjust=False)
-    if df.empty:
+# Deep history = 10Y max viewport + ~1Y indicator lookback so SMA 200 / MACD / RSI / YoY / TTM
+# metrics have zero warm-up NaN gaps even at the far-left edge of the 10Y view.
+DEEP_HISTORY_YEARS = 11
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_deep_daily_history(ticker):
+    """
+    Single deep daily OHLCV fetch per ticker (cache keyed by ticker ONLY, never by timeframe).
+    Shared by the Technical Chart and the Fundamental Chart so switching 1M / 6M / YTD / 1Y / 5Y / 10Y
+    (or switching tabs) never triggers a redundant API call.
+    """
+    sym = (ticker or "").strip().upper()
+    if not sym:
+        return None
+    stock = yf.Ticker(sym)
+    start = (pd.Timestamp.today().normalize() - pd.DateOffset(years=DEEP_HISTORY_YEARS)).strftime("%Y-%m-%d")
+    df = pd.DataFrame()
+    for kwargs in ({"start": start}, {"period": "max"}, {"period": "10y"}):
+        try:
+            df = stock.history(interval="1d", auto_adjust=False, **kwargs)
+        except Exception:
+            df = pd.DataFrame()
+        if df is not None and not df.empty:
+            break
+    if df is None or df.empty:
         return None
     df.index = pd.to_datetime(df.index).tz_localize(None).normalize().astype("datetime64[ns]")
     df = df[df.index <= pd.Timestamp.today().normalize()]
-    df.dropna(subset=["Close"], inplace=True)
-    df.sort_index(inplace=True)
-    df = df[~df.index.duplicated(keep="last")]
+    df = df.dropna(subset=["Close"]).sort_index()
+    df = df[~df.index.duplicated(keep="last")].copy()
+    # Bound payload if the 'max' fallback was used
+    cutoff = pd.Timestamp.today().normalize() - pd.DateOffset(years=DEEP_HISTORY_YEARS)
+    df = df[df.index >= cutoff].copy()
+    return df if not df.empty else None
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_technical_chart_data(ticker):
+    """Full deep-history OHLCV + indicators (computed on the full series BEFORE any viewport filtering)."""
+    df = get_deep_daily_history(ticker)
+    if df is None or df.empty:
+        return None
+    df = df.copy()
 
     df["SMA_20"] = df["Close"].rolling(20).mean()
     df["SMA_50"] = df["Close"].rolling(50).mean()
@@ -693,27 +727,24 @@ def get_technical_chart_data(ticker):
     return df
 
 
-@st.cache_data(ttl=300)
-def get_intraday_price_data(ticker, timeframe="1D"):
-    """Fetch intraday price bars for 1D (5m) and 5D (15m) timeframes."""
-    sym = ticker.strip().upper()
+@st.cache_data(ttl=300, show_spinner=False)
+def get_intraday_history(ticker):
+    """
+    Single 5-session 5-minute intraday fetch per ticker (cache keyed by ticker ONLY).
+    Serves both 1D and 5D: the chart sets the initial viewport and the user can pan across all 5 sessions.
+    """
+    sym = (ticker or "").strip().upper()
+    if not sym:
+        return None
     try:
-        stock = yf.Ticker(sym)
-        if timeframe == "1D":
-            df = stock.history(period="5d", interval="5m", auto_adjust=False)
-            if df.empty:
-                return None
-            df.index = pd.to_datetime(df.index).tz_localize(None)
-            last_day = df.index.normalize().max()
-            df = df[df.index.normalize() == last_day].copy()
-        else:
-            df = stock.history(period="5d", interval="15m", auto_adjust=False)
-            if df.empty:
-                return None
-            df.index = pd.to_datetime(df.index).tz_localize(None)
+        df = yf.Ticker(sym).history(period="5d", interval="5m", auto_adjust=False)
+        if df is None or df.empty:
+            return None
+        df.index = pd.to_datetime(df.index).tz_localize(None)
+        df = df.dropna(subset=["Close"]).sort_index()
+        df = df[~df.index.duplicated(keep="last")].copy()
         if df.empty:
             return None
-        df = df.dropna(subset=["Close"]).sort_index()
         df["Price"] = df["Close"]
         df["Price Return (%)"] = (df["Close"] / df["Close"].iloc[0] - 1.0) * 100.0
         df["Total Return (%)"] = df["Price Return (%)"]
@@ -722,22 +753,29 @@ def get_intraday_price_data(ticker, timeframe="1D"):
         return None
 
 
-@st.cache_data(ttl=3600)
+def get_intraday_price_data(ticker, timeframe="1D"):
+    """Backward-compatible wrapper: returns the cached 5-session intraday history (sliced to last session for 1D)."""
+    df = get_intraday_history(ticker)
+    if df is None or df.empty:
+        return None
+    if timeframe == "1D":
+        last_day = df.index.normalize().max()
+        df = df[df.index.normalize() == last_day].copy()
+    return df if not df.empty else None
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
 def get_fundamental_chart_data(ticker):
     """
-    Build a daily 10Y time-series DataFrame combining Yahoo Finance market history
-    and SEC EDGAR 10Y fundamental history (with yfinance quarterly fallback).
+    Build a deep daily time-series DataFrame (10Y viewport + 1Y lookback) combining Yahoo Finance market
+    history and SEC EDGAR fundamental history (with yfinance quarterly fallback). Cache keyed by ticker only.
     """
     sym = ticker.strip().upper()
     stock = yf.Ticker(sym)
-    df_price = stock.history(period="10y", interval="1d", auto_adjust=False)
-    if df_price.empty:
+    df_price = get_deep_daily_history(sym)
+    if df_price is None or df_price.empty:
         return None
-
-    df_price.index = pd.to_datetime(df_price.index).tz_localize(None).normalize().astype("datetime64[ns]")
-    df_price = df_price[df_price.index <= pd.Timestamp.today().normalize()]
-    df_price = df_price.dropna(subset=["Close"]).sort_index()
-    df_price = df_price.loc[~df_price.index.duplicated(keep="last")].copy()
+    df_price = df_price.copy()
 
     # Extract split dates for SEC share-count adjustment
     split_dates = []
@@ -1191,16 +1229,18 @@ def fetch_yfinance_fallback(ticker):
         split_dates_1y = []
         if price <= 0 or high_52w <= 0 or low_52w <= 0:
             try:
-                hist_1y = stock.history(period="1y", interval="1d", auto_adjust=False)
-                if hist_1y is not None and not hist_1y.empty:
+                hist_deep = get_deep_daily_history(sym)
+                if hist_deep is not None and not hist_deep.empty:
+                    cutoff_1y = hist_deep.index.max() - pd.DateOffset(years=1)
+                    hist_1y = hist_deep[hist_deep.index >= cutoff_1y]
                     if price <= 0:
                         price = _safe_float(hist_1y["Close"].dropna().iloc[-1])
                     if high_52w <= 0 and "High" in hist_1y.columns:
                         high_52w = _safe_float(hist_1y["High"].max())
                     if low_52w <= 0 and "Low" in hist_1y.columns:
                         low_52w = _safe_float(hist_1y["Low"].min())
-                    if "Stock Splits" in hist_1y.columns:
-                        sp = hist_1y[hist_1y["Stock Splits"] > 0]["Stock Splits"]
+                    if "Stock Splits" in hist_deep.columns:
+                        sp = hist_deep[hist_deep["Stock Splits"] > 0]["Stock Splits"]
                         split_dates_1y = [(dt, float(ratio)) for dt, ratio in sp.items()]
             except Exception:
                 hist_1y = pd.DataFrame()

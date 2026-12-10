@@ -3,6 +3,7 @@ import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
+from tab_summary import visible_y_range
 
 # ==========================================
 # Seeking Alpha-Style Color Palette & Catalog
@@ -680,34 +681,33 @@ def render_charting_tab(ticker_input, data_engine):
     is_pct_mode = st.session_state.chart_scale_mode == "% Change"
     active_tf = st.session_state.chart_timeframe
 
-    # Check whether intraday bars are appropriate (1D / 5D with pure price/return metrics)
+    # Intraday (5-min bars, 5 sessions) only for 1D / 5D with pure price/return metrics;
+    # every other timeframe uses the deep daily history (10Y viewport + 1Y lookback).
     intraday_compatible = active_tf in ("1D", "5D") and all(
         m in ("Price", "Price Return (%)", "Total Return (%)") for m in metrics
     )
 
-    # Fetch DataFrames for all selected symbols
-    data_dict = {}
-    missing_symbols = []
-    global_max_date = pd.Timestamp("1900-01-01")
-
-    with st.spinner("Loading SEC EDGAR & market data..."):
+    def _load_all(use_intraday):
+        loaded, miss = {}, []
         for sym in symbols:
+            # Both loaders are @st.cache_data keyed by ticker ONLY -> timeframe switches never re-fetch
             df_f = (
-                data_engine.get_intraday_price_data(sym, active_tf)
-                if intraday_compatible
+                data_engine.get_intraday_history(sym)
+                if use_intraday
                 else data_engine.get_fundamental_chart_data(sym)
             )
-            if df_f is None or df_f.empty:
-                # Fallback to daily if intraday unavailable (e.g., holiday/market closed)
-                if intraday_compatible:
-                    df_f = data_engine.get_fundamental_chart_data(sym)
-                    intraday_compatible = False
             if df_f is not None and not df_f.empty:
-                data_dict[sym] = df_f
-                if df_f.index.max() > global_max_date:
-                    global_max_date = df_f.index.max()
+                loaded[sym] = df_f
             else:
-                missing_symbols.append(sym)
+                miss.append(sym)
+        return loaded, miss
+
+    with st.spinner("Loading SEC EDGAR & market data..."):
+        data_dict, missing_symbols = _load_all(intraday_compatible)
+        if intraday_compatible and (missing_symbols or not data_dict):
+            # Intraday unavailable (holiday / pre-market / throttled) -> fall back to deep daily history for all
+            intraday_compatible = False
+            data_dict, missing_symbols = _load_all(False)
 
     if missing_symbols:
         st.warning(f"No data found for symbol(s): {', '.join(missing_symbols)}")
@@ -716,115 +716,117 @@ def render_charting_tab(ticker_input, data_engine):
         st.error("Unable to load data for the selected symbol(s). Please verify ticker symbols and retry.")
         return
 
-    # Determine exact display window [start_date, end_date] strictly clamped to today (never 2027/2028)
+    # Initial viewport [start_date, end_date] for the selected timeframe (strictly clamped to today)
     today_clamp = pd.Timestamp.today().normalize()
-    end_date = global_max_date if intraday_compatible else min(global_max_date, today_clamp)
+    global_max_date = max(df.index.max() for df in data_dict.values())
+    min_avail = min(df.index.min() for df in data_dict.values())
     if intraday_compatible:
-        start_date = min(df.index.min() for df in data_dict.values())
-    else:
-        start_date = compute_start_date(end_date, active_tf)
-        min_avail = min(df.index.min() for df in data_dict.values())
-        if start_date < min_avail:
+        end_date = global_max_date
+        if active_tf == "1D":
+            last_session = end_date.normalize()
+            session_starts = [
+                df.index[df.index >= last_session].min()
+                for df in data_dict.values()
+                if (df.index >= last_session).any()
+            ]
+            start_date = min(session_starts) if session_starts else last_session
+        else:
             start_date = min_avail
+    else:
+        end_date = min(global_max_date, today_clamp)
+        start_date = max(compute_start_date(end_date, active_tf), min_avail)
 
-    # Build Series Payload (for both Summary Cards & Plotly Traces)
+    # Build Series Payload: FULL history per series (for panning) + visible-window slice (for cards & y-range)
     series_items = []
     missing_metrics = []
     capped_notes = []
     color_idx = 0
 
+    def _window(s):
+        return s[(s.index >= start_date) & (s.index <= end_date)]
+
     for sym in symbols:
         if sym not in data_dict:
             continue
-        df_sym = data_dict[sym]
-        df_win = df_sym[(df_sym.index >= start_date) & (df_sym.index <= end_date)]
-        if df_win.empty:
-            df_win = df_sym.tail(2)
+        df_full = data_dict[sym]
+        df_full = df_full[df_full.index <= end_date]
 
         for metric in metrics:
             cap_limit = VALUATION_MULTIPLE_CAPS.get(metric) if st.session_state.chart_cap_multiples else None
             was_capped = False
-            true_s = None
 
-            # For Price Return (%) and Total Return (%), compute directly from Close / Adj Close relative to window start
-            if metric == "Price Return (%)":
-                raw_col = "Close" if "Close" in df_win.columns else "Price"
-                if raw_col not in df_win.columns:
+            if metric in ("Price Return (%)", "Total Return (%)"):
+                # Returns are rebased to the first visible bar so the card % and chart agree; the full
+                # series is rebased to the same base so panning left shows the return path before the window.
+                if metric == "Total Return (%)" and "Adj Close" in df_full.columns and df_full["Adj Close"].notna().any():
+                    raw_col = "Adj Close"
+                else:
+                    raw_col = "Close" if "Close" in df_full.columns else "Price"
+                if raw_col not in df_full.columns:
                     missing_metrics.append(f"{sym}: {metric}")
                     continue
-                raw_s = pd.to_numeric(df_win[raw_col], errors="coerce").dropna()
-                if raw_s.empty:
+                raw_full = pd.to_numeric(df_full[raw_col], errors="coerce").dropna()
+                raw_vis = _window(raw_full)
+                if raw_vis.empty:
+                    raw_vis = raw_full.tail(2)
+                if raw_vis.empty or float(raw_vis.iloc[0]) == 0:
                     missing_metrics.append(f"{sym}: {metric}")
                     continue
-                base_v = float(raw_s.iloc[0])
-                plot_s = ((raw_s / base_v) - 1.0) * 100.0 if base_v != 0 else raw_s * 0.0
-                true_s = plot_s
-                latest_abs = float(plot_s.iloc[-1])
-                period_pct = latest_abs
-                unit_group = "pct"
-                plot_is_pct = True
-            elif metric == "Total Return (%)":
-                raw_col = "Adj Close" if ("Adj Close" in df_win.columns and df_win["Adj Close"].notna().any()) else "Close"
-                if raw_col not in df_win.columns:
-                    missing_metrics.append(f"{sym}: {metric}")
-                    continue
-                raw_s = pd.to_numeric(df_win[raw_col], errors="coerce").dropna()
-                if raw_s.empty:
-                    missing_metrics.append(f"{sym}: {metric}")
-                    continue
-                base_v = float(raw_s.iloc[0])
-                plot_s = ((raw_s / base_v) - 1.0) * 100.0 if base_v != 0 else raw_s * 0.0
-                true_s = plot_s
-                latest_abs = float(plot_s.iloc[-1])
+                base_v = float(raw_vis.iloc[0])
+                plot_full = ((raw_full / base_v) - 1.0) * 100.0
+                true_full = plot_full
+                latest_abs = float(plot_full.loc[raw_vis.index[-1]])
                 period_pct = latest_abs
                 unit_group = "pct"
                 plot_is_pct = True
             else:
-                if metric not in df_win.columns:
+                if metric not in df_full.columns:
                     missing_metrics.append(f"{sym}: {metric}")
                     continue
-                raw_s = pd.to_numeric(df_win[metric], errors="coerce").dropna()
-                if raw_s.empty:
+                raw_full = pd.to_numeric(df_full[metric], errors="coerce").dropna()
+                raw_vis = _window(raw_full)
+                if raw_vis.empty:
                     missing_metrics.append(f"{sym}: {metric}")
                     continue
-                first_v = float(raw_s.iloc[0])
-                latest_abs = float(raw_s.iloc[-1])
-                if first_v != 0:
-                    period_pct = ((latest_abs - first_v) / abs(first_v)) * 100.0
-                else:
-                    period_pct = None
+                first_v = float(raw_vis.iloc[0])
+                latest_abs = float(raw_vis.iloc[-1])
+                period_pct = ((latest_abs - first_v) / abs(first_v)) * 100.0 if first_v != 0 else None
 
                 if is_pct_mode:
-                    if first_v != 0:
-                        plot_s = ((raw_s - first_v) / abs(first_v)) * 100.0
-                    else:
-                        plot_s = raw_s * 0.0
-                    true_s = plot_s
+                    plot_full = ((raw_full - first_v) / abs(first_v)) * 100.0 if first_v != 0 else raw_full * 0.0
+                    true_full = plot_full
                     unit_group = "pct"
                     plot_is_pct = True
                 else:
-                    true_s = raw_s
+                    true_full = raw_full
                     if cap_limit is not None:
-                        exceeded = (raw_s > cap_limit) | (raw_s < 0)
-                        if exceeded.any():
+                        exceeded_any = (raw_full > cap_limit) | (raw_full < 0)
+                        exceeded_vis = (raw_vis > cap_limit) | (raw_vis < 0)
+                        if exceeded_any.any():
                             was_capped = True
+                        if exceeded_vis.any():
                             capped_notes.append(f"{sym} {metric} (capped at {cap_limit:.0f}x)")
-                        plot_s = raw_s.clip(lower=0.0, upper=cap_limit)
+                        plot_full = raw_full.clip(lower=0.0, upper=cap_limit)
                     else:
-                        plot_s = raw_s
+                        plot_full = raw_full
                     unit_group = get_metric_unit_group(metric)
                     plot_is_pct = False
+
+            vis_plot = _window(plot_full)
+            if vis_plot.empty:
+                vis_plot = plot_full.tail(2)
 
             series_items.append(
                 {
                     "symbol": sym,
                     "metric": metric,
                     "color": SERIES_COLORS[color_idx % len(SERIES_COLORS)],
-                    "series": plot_s,
-                    "true_series": true_s,
+                    "series": plot_full,
+                    "true_series": true_full,
+                    "visible_series": vis_plot,
                     "cap_limit": cap_limit if was_capped else None,
                     "latest_abs": latest_abs,
-                    "latest_plot": float(plot_s.iloc[-1]),
+                    "latest_plot": float(vis_plot.iloc[-1]),
                     "period_pct": period_pct,
                     "unit_group": unit_group,
                     "plot_is_pct": plot_is_pct,
@@ -965,7 +967,8 @@ def render_charting_tab(ticker_input, data_engine):
     if is_pct_mode or all(it["metric"] in ("Price Return (%)", "Total Return (%)") for it in series_items):
         fig.add_hline(y=0, line_dash="dot", line_color="rgba(255,255,255,0.28)", line_width=1)
 
-    # Axis Formatting (full auto-scale + 2D box-zoom Y rescaling enabled)
+    # Axis Formatting — initial Y viewport framed strictly on values inside [start_date, end_date]
+    # (full history is still loaded so the user can pan; fixedrange=False keeps manual vertical zoom)
     if is_pct_mode:
         y1_title = "% Change"
         y1_tickprefix, y1_ticksuffix = "", "%"
@@ -978,49 +981,56 @@ def render_charting_tab(ticker_input, data_engine):
         y1_ticksuffix = "%" if primary_unit == "pct" else ("x" if primary_unit == "ratio" else "")
         y1_tickprefix = "$" if primary_unit in ("per_share", "currency_large") else ""
 
-    fig.update_yaxes(
+    def _on_secondary(it):
+        return use_secondary_y and it["unit_group"] == distinct_units[1]
+
+    y1_kwargs = dict(
         title_text=y1_title,
         tickprefix=y1_tickprefix,
         ticksuffix=y1_ticksuffix,
-        autorange=True,
         fixedrange=False,
         gridcolor="rgba(255,255,255,0.08)",
         zerolinecolor="rgba(255,255,255,0.18)",
-        secondary_y=False,
     )
+    y1_range = visible_y_range([it["visible_series"] for it in series_items if not _on_secondary(it)])
+    if y1_range:
+        y1_kwargs["range"] = y1_range
+    else:
+        y1_kwargs["autorange"] = True
+    fig.update_yaxes(secondary_y=False, **y1_kwargs)
 
     if use_secondary_y:
         sec_unit = distinct_units[1]
-        y2_title = get_axis_title(sec_unit, is_pct_normalized=False)
-        y2_ticksuffix = "%" if sec_unit == "pct" else ("x" if sec_unit == "ratio" else "")
-        y2_tickprefix = "$" if sec_unit in ("per_share", "currency_large") else ""
-        fig.update_yaxes(
-            title_text=y2_title,
-            tickprefix=y2_tickprefix,
-            ticksuffix=y2_ticksuffix,
-            autorange=True,
+        y2_kwargs = dict(
+            title_text=get_axis_title(sec_unit, is_pct_normalized=False),
+            tickprefix="$" if sec_unit in ("per_share", "currency_large") else "",
+            ticksuffix="%" if sec_unit == "pct" else ("x" if sec_unit == "ratio" else ""),
             fixedrange=False,
             showgrid=False,
-            secondary_y=True,
         )
+        y2_range = visible_y_range([it["visible_series"] for it in series_items if _on_secondary(it)])
+        if y2_range:
+            y2_kwargs["range"] = y2_range
+        else:
+            y2_kwargs["autorange"] = True
+        fig.update_yaxes(secondary_y=True, **y2_kwargs)
 
-    # Strictly clamp X-axis to actual data range (eliminates blank 2027-2028 padding)
-    actual_min_x = min(it["series"].index.min() for it in series_items)
-    actual_max_x = max(it["series"].index.max() for it in series_items)
+    # Initial X viewport = selected timeframe (never beyond the latest data point -> no 2027/2028 padding).
+    # The full deep history is in the figure, so dragging left pans into older data with no rerun / re-fetch.
+    if intraday_compatible:
+        x_range = [start_date, end_date]
+        rangebreaks = [dict(bounds=["sat", "mon"]), dict(bounds=[16, 9.5], pattern="hour")]
+    else:
+        x_range = [start_date - pd.Timedelta(hours=12), end_date + pd.Timedelta(hours=12)]
+        rangebreaks = [dict(bounds=["sat", "mon"])]
 
     xaxis_cfg = dict(
-        range=[actual_min_x, actual_max_x],
+        range=x_range,
         showgrid=True,
         gridcolor="rgba(255,255,255,0.05)",
         rangeslider=dict(visible=False),
+        rangebreaks=rangebreaks,
     )
-    if not intraday_compatible:
-        xaxis_cfg["rangebreaks"] = [dict(bounds=["sat", "mon"])]
-    elif active_tf == "5D":
-        xaxis_cfg["rangebreaks"] = [
-            dict(bounds=["sat", "mon"]),
-            dict(bounds=[16, 9.5], pattern="hour"),
-        ]
 
     fig.update_layout(
         template="plotly_dark",
@@ -1028,10 +1038,16 @@ def render_charting_tab(ticker_input, data_engine):
         plot_bgcolor="rgba(17,22,30,0.45)",
         height=580,
         hovermode="x unified",
-        dragmode="zoom",
+        dragmode="pan",
         showlegend=False,
         xaxis=xaxis_cfg,
         margin=dict(l=16, r=16, t=18, b=16),
+        # Reset the viewport only when the selection changes; keep the user's pan/zoom across unrelated reruns
+        uirevision=(
+            f"fund-{'|'.join(symbols)}-{'|'.join(metrics)}-{active_tf}-"
+            f"{st.session_state.chart_scale_mode}-{st.session_state.chart_cap_multiples}"
+        ),
     )
 
+    st.caption("🖱️ Drag to pan into older history · scroll to zoom · double-click to reset the view.")
     st.plotly_chart(fig, width="stretch", config={"scrollZoom": True, "displaylogo": False})

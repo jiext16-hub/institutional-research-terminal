@@ -22,6 +22,34 @@ def get_start_date(last_date, timeframe):
     return last_date - pd.DateOffset(years=10)
 
 
+def visible_y_range(values, pad_ratio=0.02):
+    """
+    Compute an initial Y-axis range framed strictly on the values visible inside [start_date, end_date].
+    Implements [visible_min * 0.98, visible_max * 1.02] in a sign-aware way (so negative values such as
+    MACD or % change still get outward padding), and guarantees a non-zero span. Returns None if no data.
+    """
+    if values is None:
+        return None
+    if isinstance(values, (list, tuple)):
+        parts = [pd.to_numeric(pd.Series(v), errors="coerce") for v in values if v is not None]
+        if not parts:
+            return None
+        s = pd.concat(parts, axis=0)
+    else:
+        s = pd.to_numeric(pd.Series(values), errors="coerce")
+    s = s.replace([float("inf"), float("-inf")], pd.NA).dropna()
+    if s.empty:
+        return None
+    vmin, vmax = float(s.min()), float(s.max())
+    span = vmax - vmin
+    lo = vmin * (1 - pad_ratio) if vmin > 0 else (vmin * (1 + pad_ratio) if vmin < 0 else -span * pad_ratio)
+    hi = vmax * (1 + pad_ratio) if vmax > 0 else (vmax * (1 - pad_ratio) if vmax < 0 else span * pad_ratio)
+    if hi - lo <= 1e-12:
+        bump = abs(vmax) * 0.01 if vmax != 0 else 1.0
+        lo, hi = vmin - bump, vmax + bump
+    return [lo, hi]
+
+
 def render_summary_tab(data, ticker_input, data_engine):
     if data and data.get("Price", 0) > 0:
         price = float(data["Price"])
@@ -100,18 +128,21 @@ def render_summary_tab(data, ticker_input, data_engine):
         )
         t_osc = tc4.radio("Bottom Oscillator", ["Volume Only", "RSI (14)", "MACD (12,26,9)"], horizontal=True)
 
-        # Indicators (SMA 20/50/200, EMA 20, BB, RSI, MACD) are pre-computed on full 10Y history first
+        # Full deep history (10Y viewport + 1Y lookback) with SMA/EMA/BB/RSI/MACD pre-computed on the FULL series.
+        # Cached by ticker only -> switching timeframe never re-fetches.
         df_tech = data_engine.get_technical_chart_data(ticker_input)
 
         if df_tech is not None and not df_tech.empty:
             today = pd.Timestamp.today().normalize()
             last_date = min(df_tech.index.max(), today)
-            start_date = max(get_start_date(last_date, t_timeframe), df_tech.index.min())
+            df_full = df_tech[df_tech.index <= last_date]
+            start_date = max(get_start_date(last_date, t_timeframe), df_full.index.min())
 
-            # Slice AFTER computing full-history indicators so timeframes filter crisply without warm-up gaps
-            df_plot = df_tech[(df_tech.index >= start_date) & (df_tech.index <= last_date)].copy()
-            if df_plot.empty:
-                df_plot = df_tech.tail(20).copy()
+            # Visible window is used ONLY to frame the initial viewport (x/y ranges); the full history is plotted
+            vis = df_full[(df_full.index >= start_date) & (df_full.index <= last_date)]
+            if vis.empty:
+                vis = df_full.tail(20)
+                start_date = vis.index.min()
 
             row_heights = [0.72, 0.28] if t_osc == "Volume Only" else [0.58, 0.20, 0.22]
             rows = 2 if t_osc == "Volume Only" else 3
@@ -123,75 +154,79 @@ def render_summary_tab(data, ticker_input, data_engine):
                 vertical_spacing=0.03,
             )
 
+            x_full = df_full.index
             if t_type == "Candlestick":
                 fig.add_trace(
                     go.Candlestick(
-                        x=df_plot.index,
-                        open=df_plot["Open"],
-                        high=df_plot["High"],
-                        low=df_plot["Low"],
-                        close=df_plot["Close"],
+                        x=x_full,
+                        open=df_full["Open"],
+                        high=df_full["High"],
+                        low=df_full["Low"],
+                        close=df_full["Close"],
                         name="Price",
                     ),
                     row=1,
                     col=1,
                 )
+                price_vis_cols = [vis["Low"], vis["High"]]
             else:
                 fig.add_trace(
                     go.Scatter(
-                        x=df_plot.index,
-                        y=df_plot["Close"],
+                        x=x_full,
+                        y=df_full["Close"],
                         line=dict(color="#00b4d8", width=2),
                         name="Close",
                     ),
                     row=1,
                     col=1,
                 )
+                price_vis_cols = [vis["Close"]]
 
-            overlay_series = [df_plot["Low"], df_plot["High"]]
-            if "SMA 20" in t_overlays:
-                fig.add_trace(go.Scatter(x=df_plot.index, y=df_plot["SMA_20"], line=dict(color="#f9c74f", width=1.2), name="SMA 20"), row=1, col=1)
-                overlay_series.append(df_plot["SMA_20"])
-            if "SMA 50" in t_overlays:
-                fig.add_trace(go.Scatter(x=df_plot.index, y=df_plot["SMA_50"], line=dict(color="#f3722c", width=1.5), name="SMA 50"), row=1, col=1)
-                overlay_series.append(df_plot["SMA_50"])
-            if "SMA 200" in t_overlays:
-                fig.add_trace(go.Scatter(x=df_plot.index, y=df_plot["SMA_200"], line=dict(color="#f94144", width=1.5), name="SMA 200"), row=1, col=1)
-                overlay_series.append(df_plot["SMA_200"])
-            if "EMA 20" in t_overlays:
-                fig.add_trace(go.Scatter(x=df_plot.index, y=df_plot["EMA_20"], line=dict(color="#90be6d", width=1.2, dash="dot"), name="EMA 20"), row=1, col=1)
-                overlay_series.append(df_plot["EMA_20"])
+            overlay_specs = {
+                "SMA 20": [("SMA_20", dict(color="#f9c74f", width=1.2))],
+                "SMA 50": [("SMA_50", dict(color="#f3722c", width=1.5))],
+                "SMA 200": [("SMA_200", dict(color="#f94144", width=1.5))],
+                "EMA 20": [("EMA_20", dict(color="#90be6d", width=1.2, dash="dot"))],
+            }
+            for ov_name, specs in overlay_specs.items():
+                if ov_name in t_overlays:
+                    for col_name, line_cfg in specs:
+                        fig.add_trace(go.Scatter(x=x_full, y=df_full[col_name], line=line_cfg, name=ov_name), row=1, col=1)
+                        price_vis_cols.append(vis[col_name])
             if "Bollinger Bands" in t_overlays:
-                fig.add_trace(go.Scatter(x=df_plot.index, y=df_plot["BB_Upper"], line=dict(color="rgba(255,255,255,0.25)"), name="BB Upper"), row=1, col=1)
-                fig.add_trace(go.Scatter(x=df_plot.index, y=df_plot["BB_Lower"], line=dict(color="rgba(255,255,255,0.25)"), fill="tonexty", fillcolor="rgba(255,255,255,0.05)", name="BB Lower"), row=1, col=1)
-                overlay_series.extend([df_plot["BB_Upper"], df_plot["BB_Lower"]])
+                fig.add_trace(go.Scatter(x=x_full, y=df_full["BB_Upper"], line=dict(color="rgba(255,255,255,0.25)"), name="BB Upper"), row=1, col=1)
+                fig.add_trace(go.Scatter(x=x_full, y=df_full["BB_Lower"], line=dict(color="rgba(255,255,255,0.25)"), fill="tonexty", fillcolor="rgba(255,255,255,0.05)", name="BB Lower"), row=1, col=1)
+                price_vis_cols.extend([vis["BB_Upper"], vis["BB_Lower"]])
 
-            vol_colors = ["#2ca02c" if c >= o else "#d62728" for c, o in zip(df_plot["Close"], df_plot["Open"])]
-            fig.add_trace(go.Bar(x=df_plot.index, y=df_plot["Volume"], marker_color=vol_colors, name="Volume"), row=2, col=1)
+            vol_colors = ["#2ca02c" if c >= o else "#d62728" for c, o in zip(df_full["Close"], df_full["Open"])]
+            fig.add_trace(go.Bar(x=x_full, y=df_full["Volume"], marker_color=vol_colors, name="Volume"), row=2, col=1)
 
             if rows == 3:
                 if t_osc == "RSI (14)":
-                    fig.add_trace(go.Scatter(x=df_plot.index, y=df_plot["RSI"], line=dict(color="#9d4edd", width=1.5), name="RSI"), row=3, col=1)
+                    fig.add_trace(go.Scatter(x=x_full, y=df_full["RSI"], line=dict(color="#9d4edd", width=1.5), name="RSI"), row=3, col=1)
                     fig.add_hline(y=70, line_dash="dash", line_color="#d62728", row=3, col=1)
                     fig.add_hline(y=30, line_dash="dash", line_color="#2ca02c", row=3, col=1)
-                    fig.update_yaxes(range=[0, 100], row=3, col=1)
+                    fig.update_yaxes(range=[0, 100], fixedrange=False, row=3, col=1)
                 else:
-                    fig.add_trace(go.Scatter(x=df_plot.index, y=df_plot["MACD"], line=dict(color="#4cc9f0", width=1.5), name="MACD"), row=3, col=1)
-                    fig.add_trace(go.Scatter(x=df_plot.index, y=df_plot["Signal"], line=dict(color="#f8961e", width=1.5), name="Signal"), row=3, col=1)
-                    macd_col = ["#2ca02c" if val >= 0 else "#d62728" for val in df_plot["MACD_Hist"]]
-                    fig.add_trace(go.Bar(x=df_plot.index, y=df_plot["MACD_Hist"], marker_color=macd_col, name="Hist"), row=3, col=1)
+                    fig.add_trace(go.Scatter(x=x_full, y=df_full["MACD"], line=dict(color="#4cc9f0", width=1.5), name="MACD"), row=3, col=1)
+                    fig.add_trace(go.Scatter(x=x_full, y=df_full["Signal"], line=dict(color="#f8961e", width=1.5), name="Signal"), row=3, col=1)
+                    macd_col = ["#2ca02c" if val >= 0 else "#d62728" for val in df_full["MACD_Hist"]]
+                    fig.add_trace(go.Bar(x=x_full, y=df_full["MACD_Hist"], marker_color=macd_col, name="Hist"), row=3, col=1)
+                    macd_rng = visible_y_range([vis["MACD"], vis["Signal"], vis["MACD_Hist"]], pad_ratio=0.10)
+                    if macd_rng:
+                        fig.update_yaxes(range=macd_rng, fixedrange=False, row=3, col=1)
 
-            # Dynamic Y-axis range on row 1 with 5% padding around the sliced window
-            combined_y = pd.concat(overlay_series, axis=0).dropna()
-            if not combined_y.empty:
-                y_min = float(combined_y.min())
-                y_max = float(combined_y.max())
-                pad = max((y_max - y_min) * 0.05, y_max * 0.01)
-                fig.update_yaxes(range=[max(0.0, y_min - pad), y_max + pad], fixedrange=False, row=1, col=1)
+            # Frame the initial Y viewport on the VISIBLE window only (full 10Y is still loaded for panning)
+            price_rng = visible_y_range(price_vis_cols, pad_ratio=0.02)
+            if price_rng:
+                fig.update_yaxes(range=price_rng, fixedrange=False, row=1, col=1)
+            vol_max = float(pd.to_numeric(vis["Volume"], errors="coerce").max() or 0.0)
+            if vol_max > 0:
+                fig.update_yaxes(range=[0, vol_max * 1.05], fixedrange=False, row=2, col=1)
 
-            x_min, x_max = df_plot.index.min(), df_plot.index.max()
+            # Initial X viewport = selected timeframe; drag/pan left reveals older history with no rerun or fetch
             fig.update_xaxes(
-                range=[x_min, x_max],
+                range=[start_date - pd.Timedelta(hours=12), last_date + pd.Timedelta(hours=12)],
                 rangeslider=dict(visible=False),
                 rangebreaks=[dict(bounds=["sat", "mon"])],
             )
@@ -199,10 +234,13 @@ def render_summary_tab(data, ticker_input, data_engine):
                 template="plotly_dark",
                 height=620,
                 showlegend=False,
-                dragmode="zoom",
+                dragmode="pan",
                 hovermode="x unified",
                 margin=dict(l=10, r=10, t=10, b=10),
+                # Reset viewport when timeframe/ticker/chart config changes; preserve user pan/zoom otherwise
+                uirevision=f"tech-{ticker_input}-{t_timeframe}-{t_type}-{t_osc}",
             )
+            st.caption("🖱️ Drag to pan into older history · scroll to zoom · double-click to reset the view.")
             st.plotly_chart(fig, width="stretch", config={"scrollZoom": True, "displaylogo": False})
     else:
         st.error("No valid data available for this ticker.")
