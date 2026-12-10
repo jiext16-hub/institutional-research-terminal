@@ -150,7 +150,28 @@ def _collect_tag_rows(facts_ns, tags, preferred_units=None):
     df = pd.DataFrame(all_rows)
     df["end"] = pd.to_datetime(df["end"], errors="coerce")
     df["filed"] = pd.to_datetime(df["filed"], errors="coerce")
-    df = df.dropna(subset=["end", "val"])
+    df["val"] = pd.to_numeric(df["val"], errors="coerce").astype("float64")
+    df = df.dropna(subset=["end", "val"]).copy()
+    return df
+
+
+def _apply_split_adjustments(df, split_dates):
+    """Apply stock split ratios safely to pre-split SEC share rows (pandas 2.x & 3.x CoW-safe)."""
+    if df.empty or not split_dates:
+        return df
+    df = df.copy()
+    adj = pd.to_numeric(df["val"], errors="coerce").astype("float64").copy()
+    filed = pd.to_datetime(df["filed"], errors="coerce").dt.tz_localize(None).astype("datetime64[ns]")
+    for s_date, s_ratio in split_dates:
+        ratio = float(s_ratio) if s_ratio is not None else 1.0
+        if ratio > 0 and ratio != 1.0:
+            s_ts = pd.Timestamp(s_date)
+            if s_ts.tzinfo is not None:
+                s_ts = s_ts.tz_localize(None)
+            mask = (filed.notna() & (filed < s_ts)).reindex(adj.index, fill_value=False)
+            if mask.any():
+                adj.loc[mask] = adj.loc[mask] * ratio
+    df["val"] = adj.astype("float64")
     return df
 
 
@@ -158,32 +179,21 @@ def extract_sec_instant(facts_ns, tags, col_name, preferred_units=None, split_da
     """Extract point-in-time (Balance Sheet / Shares) quarterly series from SEC EDGAR."""
     df = _collect_tag_rows(facts_ns, tags, preferred_units=preferred_units)
     if df.empty:
-        return pd.Series(dtype=float, name=col_name)
+        return pd.Series(dtype="float64", name=col_name)
 
     # Instant facts have no start date (or start == end)
     if "start" in df.columns:
-        df = df[df["start"].isna() | (df["start"] == df["end"].dt.strftime("%Y-%m-%d"))]
+        df = df[df["start"].isna() | (df["start"] == df["end"].dt.strftime("%Y-%m-%d"))].copy()
     if df.empty:
-        return pd.Series(dtype=float, name=col_name)
+        return pd.Series(dtype="float64", name=col_name)
 
     # Optional split adjustment based on filing date for share counts
-    if split_dates:
-        adj_vals = df["val"].to_numpy(dtype=float)
-        filed_ts = df["filed"].to_numpy()
-        for s_date, s_ratio in split_dates:
-            if s_ratio and s_ratio != 1.0:
-                mask = filed_ts < np.datetime64(s_date)
-                adj_vals[mask] = adj_vals[mask] * s_ratio
-        df = df.copy()
-        df["val"] = adj_vals
+    df = _apply_split_adjustments(df, split_dates)
 
-    # Prefer higher-priority tag (lower priority index), then latest filing date
-    df = df.sort_values(["end", "priority", "filed"], ascending=[True, False, True])
-    # For same end date, keep lowest priority tag if available at same/newer filing; simplest & cleanest:
-    # keep latest filed, breaking ties by tag priority
+    # Keep latest filed per end date, breaking ties by tag priority
     df = df.sort_values(["end", "filed", "priority"], ascending=[True, True, False])
     df = df.drop_duplicates(subset=["end"], keep="last")
-    s = df.set_index("end")["val"].sort_index()
+    s = df.set_index("end")["val"].astype("float64").sort_index()
     s.index = pd.to_datetime(s.index).tz_localize(None).astype("datetime64[ns]")
     s.name = col_name
     return s
@@ -277,7 +287,7 @@ def extract_sec_flow(facts_ns, tags, col_name, preferred_units=None):
 
     # Build quarterly Series
     if quarters:
-        s_q = pd.Series({k: v[1] for k, v in quarters.items()}, name=col_name).sort_index()
+        s_q = pd.Series({k: float(v[1]) for k, v in quarters.items()}, dtype="float64", name=col_name).sort_index()
         s_q.index = pd.to_datetime(s_q.index).tz_localize(None).astype("datetime64[ns]")
         # Collapse near-duplicate quarter-end dates within 10 days (52/53-week fiscal calendars)
         if len(s_q) > 1:
@@ -289,13 +299,13 @@ def extract_sec_flow(facts_ns, tags, col_name, preferred_units=None):
                 keep_mask.append(True)
             s_q = s_q[keep_mask]
     else:
-        s_q = pd.Series(dtype=float, name=col_name)
+        s_q = pd.Series(dtype="float64", name=col_name)
 
     # Compute exact Rolling TTM from 4 consecutive quarters (spanning ~300-420 days)
     ttm_dict = {}
     if len(s_q) >= 4:
         q_dates = s_q.index.to_list()
-        q_vals = s_q.to_numpy(dtype=float)
+        q_vals = s_q.to_numpy(dtype="float64", copy=True)
         for i in range(3, len(q_dates)):
             span = (q_dates[i] - q_dates[i - 3]).days
             # 4 quarters from Q1 end to Q4 end spans ~270 days (3 intervals of ~90d)
@@ -309,10 +319,10 @@ def extract_sec_flow(facts_ns, tags, col_name, preferred_units=None):
             ttm_dict[dt] = float(val)
 
     if ttm_dict:
-        s_ttm = pd.Series(ttm_dict, name=f"{col_name} (TTM)").sort_index()
+        s_ttm = pd.Series(ttm_dict, dtype="float64", name=f"{col_name} (TTM)").sort_index()
         s_ttm.index = pd.to_datetime(s_ttm.index).tz_localize(None).astype("datetime64[ns]")
     else:
-        s_ttm = pd.Series(dtype=float, name=f"{col_name} (TTM)")
+        s_ttm = pd.Series(dtype="float64", name=f"{col_name} (TTM)")
 
     return s_q, s_ttm
 
@@ -536,22 +546,17 @@ def fetch_sec_edgar_fundamentals(ticker, split_dates=None):
             preferred_units=["shares"],
         )
         if not df_sh.empty:
-            if split_dates:
-                adj = df_sh["val"].to_numpy(dtype=float)
-                filed_ts = df_sh["filed"].to_numpy()
-                for s_date, s_ratio in split_dates:
-                    if s_ratio and s_ratio != 1.0:
-                        mask = filed_ts < np.datetime64(s_date)
-                        adj[mask] = adj[mask] * s_ratio
-                df_sh = df_sh.copy()
-                df_sh["val"] = adj
+            df_sh = df_sh[df_sh["val"] > 0].copy()
+            if df_sh.empty:
+                return pd.Series(dtype="float64", name="SEC Shares")
+            df_sh = _apply_split_adjustments(df_sh, split_dates)
             df_sh = df_sh.sort_values(["end", "filed", "priority"], ascending=[True, True, False])
             df_sh = df_sh.drop_duplicates(subset=["end"], keep="last")
-            s = df_sh.set_index("end")["val"].sort_index()
+            s = df_sh.set_index("end")["val"].astype("float64").sort_index()
             s.index = pd.to_datetime(s.index).tz_localize(None).astype("datetime64[ns]")
             s.name = "SEC Shares"
             return s
-        return pd.Series(dtype=float, name="SEC Shares")
+        return pd.Series(dtype="float64", name="SEC Shares")
 
     shares_s = _extract_diluted_shares()
     if shares_s.empty:
@@ -593,12 +598,13 @@ def fetch_sec_edgar_fundamentals(ticker, split_dates=None):
     ]
     for src_col, dst_col in growth_targets:
         if src_col in df_q.columns:
-            s = df_q[src_col].dropna()
+            s = pd.to_numeric(df_q[src_col], errors="coerce").astype("float64").dropna()
             if len(s) >= 2:
                 s_df = s.reset_index()
                 s_df.columns = ["date", "val"]
+                s_df["date"] = pd.to_datetime(s_df["date"]).astype("datetime64[ns]")
                 prior_df = s_df.copy()
-                prior_df["date"] = prior_df["date"] + pd.DateOffset(years=1)
+                prior_df["date"] = pd.to_datetime(prior_df["date"] + pd.DateOffset(years=1)).astype("datetime64[ns]")
                 prior_df.columns = ["date", "prior_val"]
                 merged = pd.merge_asof(
                     s_df.sort_values("date"),
@@ -609,7 +615,7 @@ def fetch_sec_edgar_fundamentals(ticker, split_dates=None):
                 )
                 valid_prior = merged["prior_val"].where(merged["prior_val"].abs() > 0)
                 growth = ((merged["val"] - valid_prior) / valid_prior.abs()) * 100.0
-                g_series = pd.Series(growth.values, index=merged["date"], name=dst_col).dropna()
+                g_series = pd.Series(growth.to_numpy(dtype="float64"), index=merged["date"], name=dst_col).dropna()
                 df_q[dst_col] = g_series.reindex(df_q.index).ffill()
 
     return df_q
@@ -724,7 +730,7 @@ def get_fundamental_chart_data(ticker):
         df_price["Annual Dividend Per Share (TTM)"] = 0.0
         df_price["Dividend Yield (TTM %)"] = 0.0
 
-    # Safe info fetch
+    # Safe info fetch (yfinance ticker.info may be rate-limited on cloud IPs)
     try:
         info = stock.info or {}
     except Exception:
@@ -733,14 +739,19 @@ def get_fundamental_chart_data(ticker):
     last_close = float(df_price["Close"].iloc[-1])
     mcap_info = float(info.get("marketCap") or 0)
     implied_sh = float(info.get("impliedSharesOutstanding") or 0)
-    if implied_sh > 0:
+    sh_info = float(info.get("sharesOutstanding") or 0)
+    if implied_sh > 1000:
         current_shares = implied_sh
+        has_yf_shares = True
     elif mcap_info > 0 and last_close > 0:
         current_shares = mcap_info / last_close
+        has_yf_shares = True
+    elif sh_info > 1000:
+        current_shares = sh_info
+        has_yf_shares = True
     else:
-        current_shares = float(info.get("sharesOutstanding") or 1.0)
-    if current_shares <= 0:
-        current_shares = 1.0
+        current_shares = 0.0
+        has_yf_shares = False
 
     # 1. Primary Source: SEC EDGAR 10Y+ Fundamentals
     df_q = fetch_sec_edgar_fundamentals(sym, split_dates=split_dates)
@@ -796,23 +807,27 @@ def get_fundamental_chart_data(ticker):
         df_price[fundamental_cols] = df_price[fundamental_cols].ffill()
 
     # Build clean split-adjusted Shares Outstanding series
-    # Use current_shares anchored cleanly; if SEC Shares is close in magnitude (within 0.3x - 3x of current_shares),
-    # use historical SEC Shares to capture share buybacks/dilution accurately (e.g., MSFT/AAPL),
-    # otherwise fall back to current_shares (e.g., multi-class shares like GOOGL where DEI only reports Class A+B+C inconsistently).
+    # When yfinance info is rate-limited (has_yf_shares=False), always trust SEC EDGAR shares.
+    # Otherwise, use historical SEC Shares when consistent with yfinance consolidated shares.
     use_sec_shares = False
     if "SEC Shares" in df_price.columns and df_price["SEC Shares"].notna().any():
         last_sec_sh = float(df_price["SEC Shares"].dropna().iloc[-1])
-        if 0.65 * current_shares <= last_sec_sh <= 1.5 * current_shares:
+        if last_sec_sh > 1000 and (
+            (not has_yf_shares) or (0.65 * current_shares <= last_sec_sh <= 1.5 * current_shares)
+        ):
             use_sec_shares = True
 
     if use_sec_shares:
-        # Scale smoothly so latest value aligns closely and drop outliers
-        shares_series = df_price["SEC Shares"].ffill().bfill()
+        shares_series = pd.to_numeric(df_price["SEC Shares"], errors="coerce").astype("float64").ffill().bfill()
         median_sh = shares_series.median()
-        shares_series = shares_series.where((shares_series > 0.25 * median_sh) & (shares_series < 4.0 * median_sh)).ffill().bfill()
-        df_price["Diluted Shares Outstanding"] = shares_series.fillna(current_shares)
+        if pd.notna(median_sh) and median_sh > 0:
+            shares_series = shares_series.where(
+                (shares_series > 0.25 * median_sh) & (shares_series < 4.0 * median_sh)
+            ).ffill().bfill()
+        fallback_sh = current_shares if has_yf_shares else float(shares_series.dropna().iloc[-1])
+        df_price["Diluted Shares Outstanding"] = shares_series.fillna(fallback_sh)
     else:
-        df_price["Diluted Shares Outstanding"] = current_shares
+        df_price["Diluted Shares Outstanding"] = float(current_shares if current_shares > 0 else 1.0)
 
     # Net Share Count Change YoY (%)
     sh_prev = df_price["Diluted Shares Outstanding"].shift(252)
@@ -956,85 +971,279 @@ def get_fundamental_chart_data(ticker):
 # ==========================================
 # Sidebar / Company Summary Data Fetchers
 # ==========================================
+def _safe_float(val, default=0.0):
+    try:
+        if val is None or pd.isna(val):
+            return default
+        f = float(val)
+        return f if np.isfinite(f) else default
+    except Exception:
+        return default
+
+
+def _sec_latest_value(df_sec, col_names):
+    """Return latest finite non-null float64 value across candidate columns in SEC EDGAR DataFrame."""
+    if df_sec is None or df_sec.empty:
+        return 0.0
+    for col in col_names:
+        if col in df_sec.columns:
+            s = pd.to_numeric(df_sec[col], errors="coerce").dropna()
+            if not s.empty:
+                val = float(s.iloc[-1])
+                if np.isfinite(val):
+                    return val
+    return 0.0
+
+
 def fetch_yfinance_fallback(ticker):
     try:
-        stock = yf.Ticker(ticker)
-        info = stock.info or {}
-        bs, qbs = stock.balance_sheet, stock.quarterly_balance_sheet
-        fin, qfin = stock.financials, stock.quarterly_financials
-        cf, qcf = stock.cashflow, stock.quarterly_cashflow
+        sym = ticker.strip().upper()
+        stock = yf.Ticker(sym)
 
-        price = float(info.get("currentPrice") or info.get("regularMarketPrice") or info.get("previousClose") or 0.0)
-        if price == 0.0:
-            hist = stock.history(period="5d")
-            if not hist.empty:
-                price = float(hist["Close"].iloc[-1])
+        # Safely pull yfinance info (frequently rate-limited on shared cloud IPs)
+        try:
+            info = stock.info or {}
+            if not isinstance(info, dict):
+                info = {}
+        except Exception:
+            info = {}
 
-        mcap_yf = float(info.get("marketCap") or 0.0)
-        implied_sh = float(info.get("impliedSharesOutstanding") or 0.0)
-        if implied_sh > 0:
+        # Safely pull fast_info as lightweight backup
+        fast = {}
+        try:
+            fi = stock.fast_info
+            if fi is not None:
+                for k in ("lastPrice", "marketCap", "shares", "yearHigh", "yearLow"):
+                    try:
+                        v = fi.get(k) if hasattr(fi, "get") else getattr(fi, k, None)
+                        if v is not None:
+                            fast[k] = v
+                    except Exception:
+                        pass
+        except Exception:
+            fast = {}
+
+        # Safely pull financial statements
+        def _safe_attr(obj, attr):
+            try:
+                return getattr(obj, attr)
+            except Exception:
+                return pd.DataFrame()
+
+        bs, qbs = _safe_attr(stock, "balance_sheet"), _safe_attr(stock, "quarterly_balance_sheet")
+        fin, qfin = _safe_attr(stock, "financials"), _safe_attr(stock, "quarterly_financials")
+        cf, qcf = _safe_attr(stock, "cashflow"), _safe_attr(stock, "quarterly_cashflow")
+
+        # Price & 52W Range (fallback to 1Y price history when info is rate-limited)
+        price = _safe_float(
+            info.get("currentPrice")
+            or info.get("regularMarketPrice")
+            or info.get("previousClose")
+            or fast.get("lastPrice")
+        )
+        high_52w = _safe_float(info.get("fiftyTwoWeekHigh") or fast.get("yearHigh"))
+        low_52w = _safe_float(info.get("fiftyTwoWeekLow") or fast.get("yearLow"))
+
+        hist_1y = pd.DataFrame()
+        split_dates_1y = []
+        if price <= 0 or high_52w <= 0 or low_52w <= 0:
+            try:
+                hist_1y = stock.history(period="1y", interval="1d", auto_adjust=False)
+                if hist_1y is not None and not hist_1y.empty:
+                    if price <= 0:
+                        price = _safe_float(hist_1y["Close"].dropna().iloc[-1])
+                    if high_52w <= 0 and "High" in hist_1y.columns:
+                        high_52w = _safe_float(hist_1y["High"].max())
+                    if low_52w <= 0 and "Low" in hist_1y.columns:
+                        low_52w = _safe_float(hist_1y["Low"].min())
+                    if "Stock Splits" in hist_1y.columns:
+                        sp = hist_1y[hist_1y["Stock Splits"] > 0]["Stock Splits"]
+                        split_dates_1y = [(dt, float(ratio)) for dt, ratio in sp.items()]
+            except Exception:
+                hist_1y = pd.DataFrame()
+
+        if high_52w <= 0:
+            high_52w = price
+        if low_52w <= 0:
+            low_52w = price
+
+        # Initial yfinance values
+        mcap = _safe_float(info.get("marketCap") or fast.get("marketCap"))
+        ev = _safe_float(info.get("enterpriseValue"))
+        trailing_pe = _safe_float(info.get("trailingPE"))
+        forward_pe = _safe_float(info.get("forwardPE"))
+        pb = _safe_float(info.get("priceToBook"))
+        bvps = _safe_float(info.get("bookValue"))
+        forward_eps = _safe_float(info.get("forwardEps") or info.get("trailingEps"))
+
+        implied_sh = _safe_float(info.get("impliedSharesOutstanding"))
+        yf_shares = _safe_float(info.get("sharesOutstanding") or fast.get("shares"))
+        if implied_sh > 1000:
             shares = implied_sh
-        elif mcap_yf > 0 and price > 0:
-            shares = mcap_yf / price
+        elif mcap > 0 and price > 0:
+            shares = mcap / price
+        elif yf_shares > 1000:
+            shares = yf_shares
         else:
-            shares = float(info.get("sharesOutstanding") or 1.0)
-        if shares == 0:
+            shares = 0.0
+
+        total_rev = _safe_float(info.get("totalRevenue"))
+        if total_rev <= 0:
+            total_rev = _safe_float(get_first_valid([fin, qfin], ["Total Revenue", "Operating Revenue"]))
+
+        profit_margin = _safe_float(info.get("profitMargins"))
+        net_income = _safe_float(info.get("netIncomeToCommon"))
+        if net_income == 0 and total_rev > 0 and profit_margin != 0:
+            net_income = total_rev * profit_margin
+        if net_income == 0:
+            net_income = _safe_float(get_first_valid([fin, qfin], ["Net Income"]))
+
+        ebitda = _safe_float(info.get("ebitda"))
+        if ebitda == 0:
+            ebitda = _safe_float(get_first_valid([fin, qfin], ["EBITDA", "Normalized EBITDA"]))
+
+        fcf = _safe_float(info.get("freeCashflow"))
+        if fcf == 0:
+            fcf = _safe_float(get_first_valid([cf, qcf], ["Free Cash Flow"]))
+        if fcf == 0:
+            op_cash = _safe_float(get_first_valid([cf, qcf], ["Operating Cash Flow", "Total Cash From Operating Activities"]))
+            cap_ex = _safe_float(get_first_valid([cf, qcf], ["Capital Expenditure"]))
+            if op_cash != 0:
+                fcf = op_cash - abs(cap_ex)
+
+        total_assets = _safe_float(get_first_valid([bs, qbs], ["Total Assets"]))
+        total_liabilities = _safe_float(
+            get_first_valid([bs, qbs], ["Total Liabilities Net Minority Interest", "Total Liabilities"])
+        )
+        stockholders_equity = _safe_float(
+            get_first_valid([bs, qbs], ["Stockholders Equity", "Common Stock Equity", "Total Equity Gross Minority Interest"])
+        )
+        total_debt = _safe_float(info.get("totalDebt") or get_first_valid([bs, qbs], ["Total Debt"]))
+        total_cash = _safe_float(
+            info.get("totalCash")
+            or get_first_valid(
+                [bs, qbs],
+                ["Cash Cash Equivalents And Short Term Investments", "Cash And Cash Equivalents", "Total Cash"],
+            )
+        )
+        div_rate = _safe_float(info.get("dividendRate") or info.get("trailingAnnualDividendRate"))
+        payout_ratio = _safe_float(info.get("payoutRatio"))
+
+        # ==============================================================
+        # SEC EDGAR Automatic Fallback (handles rate-limited cloud IPs)
+        # ==============================================================
+        needs_sec_fallback = any(
+            v <= 0
+            for v in [mcap, ev, trailing_pe, pb, shares, total_rev, ebitda, total_assets, stockholders_equity]
+        ) or (net_income == 0) or (fcf == 0)
+
+        used_sec_valuation = False
+        if needs_sec_fallback:
+            df_sec = fetch_sec_edgar_fundamentals(sym, split_dates=split_dates_1y)
+            if df_sec is not None and not df_sec.empty:
+                sec_shares = _sec_latest_value(df_sec, ["SEC Shares"])
+                sec_rev = _sec_latest_value(df_sec, ["Total Revenue (TTM)"])
+                sec_ni = _sec_latest_value(df_sec, ["Net Income (TTM)"])
+                sec_ebitda = _sec_latest_value(df_sec, ["EBITDA (TTM)"])
+                sec_fcf = _sec_latest_value(df_sec, ["Free Cash Flow (TTM)"])
+                sec_assets = _sec_latest_value(df_sec, ["Total Assets"])
+                sec_liab = _sec_latest_value(df_sec, ["Total Liabilities"])
+                sec_equity = _sec_latest_value(df_sec, ["Stockholders Equity"])
+                sec_debt = _sec_latest_value(df_sec, ["Total Debt", "Long Term Debt"])
+                sec_cash = _sec_latest_value(df_sec, ["Cash & Short-Term Investments", "Cash & Equivalents"])
+                sec_div_paid = abs(_sec_latest_value(df_sec, ["Dividends Paid (TTM)"]))
+
+                if shares <= 1000 and sec_shares > 1000:
+                    shares = sec_shares
+                    used_sec_valuation = True
+                if total_rev <= 0 and sec_rev > 0:
+                    total_rev = sec_rev
+                if net_income == 0 and sec_ni != 0:
+                    net_income = sec_ni
+                if ebitda == 0 and sec_ebitda != 0:
+                    ebitda = sec_ebitda
+                if fcf == 0 and sec_fcf != 0:
+                    fcf = sec_fcf
+                if total_assets <= 0 and sec_assets > 0:
+                    total_assets = sec_assets
+                if total_liabilities <= 0 and sec_liab > 0:
+                    total_liabilities = sec_liab
+                if stockholders_equity <= 0 and sec_equity > 0:
+                    stockholders_equity = sec_equity
+                if total_debt <= 0 and sec_debt > 0:
+                    total_debt = sec_debt
+                if total_cash <= 0 and sec_cash > 0:
+                    total_cash = sec_cash
+                if div_rate <= 0 and sec_div_paid > 0 and shares > 1000:
+                    div_rate = sec_div_paid / shares
+                if payout_ratio <= 0 and sec_div_paid > 0 and net_income > 0:
+                    payout_ratio = sec_div_paid / net_income
+
+        # Final valuation computations whenever yfinance returned 0 / None / N/A
+        if shares <= 0:
             shares = 1.0
 
-        total_rev = info.get("totalRevenue")
-        if not total_rev:
-            total_rev = get_first_valid([fin, qfin], ["Total Revenue", "Operating Revenue"])
-        total_rev = float(total_rev or 0.0)
+        if mcap <= 0 and price > 0 and shares > 1000:
+            mcap = price * shares
+            used_sec_valuation = True
 
-        profit_margin = float(info.get("profitMargins") or 0.0)
-        net_income = info.get("netIncomeToCommon")
-        if net_income is None:
-            net_income = total_rev * profit_margin if total_rev > 0 else 0.0
-        if not net_income and total_rev > 0:
-            net_income = get_first_valid([fin, qfin], ["Net Income"])
-        net_income = float(net_income or 0.0)
+        net_debt = total_debt - total_cash
 
-        fcf = info.get("freeCashflow")
-        if fcf is None or pd.isna(fcf) or fcf == 0:
-            fcf = get_first_valid([cf, qcf], ["Free Cash Flow"])
-        if pd.isna(fcf) or fcf == 0:
-            op_cash = get_first_valid([cf, qcf], ["Operating Cash Flow", "Total Cash From Operating Activities"])
-            cap_ex = get_first_valid([cf, qcf], ["Capital Expenditure"])
-            fcf = op_cash - abs(cap_ex) if op_cash != 0 else 0.0
-        fcf = float(fcf or 0.0)
+        if ev <= 0 and mcap > 0:
+            ev = mcap + total_debt - total_cash
+            used_sec_valuation = True
 
-        total_debt = float(info.get("totalDebt") or get_first_valid([bs, qbs], ["Total Debt"]) or 0.0)
-        total_cash = float(info.get("totalCash") or get_first_valid([bs, qbs], ["Cash And Cash Equivalents", "Total Cash"]) or 0.0)
+        if trailing_pe <= 0 and mcap > 0 and net_income > 0:
+            trailing_pe = mcap / net_income
+            used_sec_valuation = True
+
+        if bvps <= 0 and stockholders_equity > 0 and shares > 1000:
+            bvps = stockholders_equity / shares
+
+        if pb <= 0 and mcap > 0 and stockholders_equity > 0:
+            pb = mcap / stockholders_equity
+            used_sec_valuation = True
+
+        if forward_eps <= 0 and net_income > 0 and shares > 1000:
+            forward_eps = net_income / shares
+
+        if forward_pe <= 0 and price > 0 and forward_eps > 0:
+            forward_pe = price / forward_eps
+
+        if div_rate <= 0 and not hist_1y.empty and "Dividends" in hist_1y.columns:
+            div_rate = _safe_float(hist_1y["Dividends"].fillna(0.0).sum())
+
+        status_label = "✅ SEC EDGAR + yfinance" if not used_sec_valuation else "✅ SEC EDGAR Valuation + yfinance Price"
 
         return {
-            "Status": "✅ SEC EDGAR + yfinance",
-            "Ticker": ticker,
-            "Company_Name": info.get("shortName") or info.get("longName") or ticker,
+            "Status": status_label,
+            "Ticker": sym,
+            "Company_Name": info.get("shortName") or info.get("longName") or sym,
             "Price": price,
-            "52W_High": float(info.get("fiftyTwoWeekHigh") or price),
-            "52W_Low": float(info.get("fiftyTwoWeekLow") or price),
+            "52W_High": high_52w,
+            "52W_Low": low_52w,
             "Shares": shares,
-            "Market_Cap": float(info.get("marketCap") or price * shares),
-            "Enterprise_Value": float(info.get("enterpriseValue") or info.get("marketCap") or 0.0),
-            "Beta": float(info.get("beta") or 1.0),
-            "Trailing_PE": float(info.get("trailingPE") or 0.0),
-            "Forward_PE": float(info.get("forwardPE") or 0.0),
-            "PB": float(info.get("priceToBook") or 0.0),
-            "Book_Value_Per_Share": float(info.get("bookValue") or 0.0),
-            "Forward_EPS": float(info.get("forwardEps") or info.get("trailingEps") or 0.0),
+            "Market_Cap": mcap,
+            "Enterprise_Value": ev,
+            "Beta": _safe_float(info.get("beta"), default=1.0),
+            "Trailing_PE": trailing_pe,
+            "Forward_PE": forward_pe,
+            "PB": pb,
+            "Book_Value_Per_Share": bvps,
+            "Forward_EPS": forward_eps,
             "Total_Revenue": total_rev,
             "Net_Income": net_income,
-            "EBITDA": float(info.get("ebitda") or get_first_valid([fin, qfin], ["EBITDA", "Normalized EBITDA"]) or 0.0),
+            "EBITDA": ebitda,
             "FCF": fcf,
-            "Total_Assets": get_first_valid([bs, qbs], ["Total Assets"]),
-            "Total_Liabilities": get_first_valid([bs, qbs], ["Total Liabilities Net Minority Interest", "Total Liabilities"]),
+            "Total_Assets": total_assets,
+            "Total_Liabilities": total_liabilities,
             "Cash": total_cash,
-            "Net_Debt": total_debt - total_cash,
-            "Dividend_Rate": float(info.get("dividendRate") or info.get("trailingAnnualDividendRate") or 0.0),
-            "Payout_Ratio": float(info.get("payoutRatio") or 0.0),
-            "Target_Mean": float(info.get("targetMeanPrice") or 0.0),
-            "Target_Low": float(info.get("targetLowPrice") or 0.0),
-            "Target_High": float(info.get("targetHighPrice") or 0.0),
+            "Net_Debt": net_debt,
+            "Dividend_Rate": div_rate,
+            "Payout_Ratio": payout_ratio,
+            "Target_Mean": _safe_float(info.get("targetMeanPrice")),
+            "Target_Low": _safe_float(info.get("targetLowPrice")),
+            "Target_High": _safe_float(info.get("targetHighPrice")),
         }
     except Exception as e:
         return {"Status": f"❌ Data Error: {str(e)}", "Ticker": ticker, "Price": 0.0, "Market_Cap": 0.0}
